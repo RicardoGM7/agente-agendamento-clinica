@@ -1,0 +1,28 @@
+{
+  "name": "analu-scheduling-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "chat": "bun run src/cli/chat.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "eval": "bun run eval/run-eval.ts",
+    "db:migrate": "bun run src/db/migrate.ts",
+    "db:seed": "bun run src/db/seed.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/google": "latest",
+    "@hono/zod-validator": "latest",
+    "ai": "latest",
+    "drizzle-orm": "latest",
+    "hono": "latest",
+    "postgres": "latest",
+    "zod": "latest"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "latest"
+  }
+}
