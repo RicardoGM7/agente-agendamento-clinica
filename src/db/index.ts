@@ -14,6 +14,7 @@ export function getSqlClient(): Sql {
       max: 10,
       idle_timeout: 20,
       prepare: false,
+      onnotice: () => {},
     });
   }
   return sqlClient;

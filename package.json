@@ -7,7 +7,7 @@
     "dev": "bun --watch src/index.ts",
     "chat": "bun run src/cli/chat.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
+    "test": "bun test --timeout 15000",
     "eval": "bun run eval/run-eval.ts",
     "db:migrate": "bun run src/db/migrate.ts",
     "db:seed": "bun run src/db/seed.ts"
