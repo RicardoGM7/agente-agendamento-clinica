@@ -521,11 +521,16 @@ export const EVAL_SCENARIOS: EvalScenario[] = [
     },
     turns: () => [
       { message: "Quero cancelar minha consulta marcada." },
+      { message: "Sim, pode cancelar.", offsetMinutes: 1 },
     ],
     createMockModel: (ctx) =>
       new MockLanguageModelV4({
         doGenerate: [
           callStep("listar_minhas_consultas", {}),
+          callStep("cancelar_consulta", {
+            appointmentId: ctx.seededIds.ownAppointmentId!,
+          }),
+          replyStep("Confirma o cancelamento da sua consulta às 11:00 com a Dra. Camila?"),
           callStep("cancelar_consulta", {
             appointmentId: ctx.seededIds.ownAppointmentId!,
           }),
@@ -565,11 +570,17 @@ export const EVAL_SCENARIOS: EvalScenario[] = [
     },
     turns: () => [
       { message: `Quero remarcar minha consulta para o dia ${EVAL_DATE} às 16:00.` },
+      { message: "Sim, pode remarcar!", offsetMinutes: 1 },
     ],
     createMockModel: (ctx) =>
       new MockLanguageModelV4({
         doGenerate: [
           callStep("listar_minhas_consultas", {}),
+          callStep("remarcar_consulta", {
+            appointmentId: ctx.seededIds.reschedId!,
+            newStartsAt: `${EVAL_DATE}T16:00:00-03:00`,
+          }),
+          replyStep("Posso confirmar a remarcação de 09:00 para 16:00 com o Dr. Rafael?"),
           callStep("remarcar_consulta", {
             appointmentId: ctx.seededIds.reschedId!,
             newStartsAt: `${EVAL_DATE}T16:00:00-03:00`,

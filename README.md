@@ -42,9 +42,9 @@ flowchart TD
 LLMs são probabilísticas — prompts reduzem erros, mas **não garantem invariantes**. Por isso, cada regra crítica é imposta **no código e no banco de dados**:
 
 1. **Motor determinístico de disponibilidade ([src/domain/availability.ts](src/domain/availability.ts)):** calcula slots em `America/Sao_Paulo` respeitando blocos de expediente (`08:00–12:00` e `13:00–18:00`), pausa de almoço, duração por serviço (`30` e `50 min`), buffer entre consultas (`10 min`), bloqueio de horários no passado e agendamentos ativos (`confirmed` ou `held` não expirado).
-2. **Confirmação humana em 2 turnos + Hold de 5 minutos ([src/services/booking.service.ts](src/services/booking.service.ts)):**
-   - `propor_agendamento` cria apenas uma reserva temporária (`status = 'held'`, TTL 5 min) registrando `created_in_turn`.
-   - `marcar_consulta` só confirma em **turno posterior** após resposta explícita do paciente, revalidando expiração, titularidade e `idempotency_key` (retries com a mesma chave retornam o mesmo agendamento sem duplicar).
+2. **Aprovação humana obrigatória em 2 turnos para TODAS as escritas na agenda ([src/services/booking.service.ts](src/services/booking.service.ts) e [src/ai/tools.ts](src/ai/tools.ts)):**
+   - **Agendar:** `propor_agendamento` cria apenas uma reserva temporária (`status = 'held'`, TTL 5 min, `created_in_turn`); `marcar_consulta` só confirma em **turno posterior** após resposta explícita (`isExplicitConfirmation`), com `idempotency_key` gerada no servidor.
+   - **Remarcar e Cancelar:** na 1ª chamada, `remarcar_consulta` / `cancelar_consulta` executam validação somente leitura (`previewReschedule` / `previewCancellation`), registram a proposta em `conversations.pending_action_json` e retornam `requiresConfirmation: true` **sem alterar `appointments`**. O `UPDATE` real só acontece no turno seguinte após `"sim"` explícito do paciente.
 3. **Trava física de concorrência no PostgreSQL ([drizzle/0000_initial.sql](drizzle/0000_initial.sql)):**
    - Toda escrita adquire `pg_advisory_xact_lock(hashtext(professional_id))`, expira holds vencidos e é protegida fisicamente pela constraint:
      ```sql
@@ -76,7 +76,7 @@ Alinhada diretamente com a stack da Analu:
 
 O provedor fica atrás de uma abstração simples ([src/ai/provider.ts](src/ai/provider.ts)) controlada por `LLM_PROVIDER`:
 
-- **Uso real (`LLM_PROVIDER=google`, modelo padrão `gemini-2.5-flash`):** escolhido pelo excelente equilíbrio entre qualidade de *tool calling* em português, baixa latência e custo muito baixo por conversa — além de oferecer camada gratuita no Google AI Studio para avaliação rápida.
+- **Uso real (`LLM_PROVIDER=google`, modelo padrão `gemini-3.5-flash-lite`):** escolhido pelo excelente equilíbrio entre qualidade de *tool calling* em português, baixa latência e custo muito baixo por conversa — além de oferecer camada gratuita no Google AI Studio para avaliação rápida.
 - **Testes e eval offline (`LLM_PROVIDER=mock`):** usa `MockLanguageModelV4` do próprio AI SDK, permitindo validar 100% das tools, guardrails e transações no PostgreSQL em segundos, sem depender de chave de API ou rede externa.
 
 ---
@@ -143,7 +143,7 @@ bun run dev
 # Checagem estrita de tipos
 bun run typecheck
 
-# Suíte completa (26 testes: domínio puro, integração/concorrência no Postgres, agente mock e rotas HTTP)
+# Suíte completa (43 testes: domínio puro, guardrails, integração/concorrência no Postgres, agente mock e rotas HTTP)
 bun run test
 
 # Suíte de eval com 16 conversas roteirizadas (modo offline determinístico)
@@ -154,9 +154,10 @@ bun run eval --mode=google
 ```
 
 ### Cobertura verificada
-- **8 testes unitários** ([tests/availability.test.ts](tests/availability.test.ts)): expediente, almoço, fim de semana, passado, 30 vs. 50 min, buffer antes/depois, hold ativo vs. expirado, cancelado e período multi-dia.
-- **7 testes de integração e concorrência real no PostgreSQL** ([tests/booking.integration.test.ts](tests/booking.integration.test.ts)): 2 requisições simultâneas (`Promise.all`) no mesmo slot (1 vence, 1 `ConflictError`), retry idempotente sem duplicar, guardrail de 2 turnos, hold expirado liberando slot, cancelamento liberando slot, remarcação para ocupado preservando a original e isolamento entre pacientes.
-- **7 testes do agente com `MockLanguageModelV4`** ([tests/agent.test.ts](tests/agent.test.ts)): fluxo 2 turnos, recusa sem "sim", bloqueio de alucinação no código, rejeição de sábado no backend, bloqueio clínico pré-LLM, silenciamento pós-transferência até `/resume` e isolamento de paciente nas tools.
+- **8 testes unitários de disponibilidade** ([tests/availability.test.ts](tests/availability.test.ts)): expediente, almoço, fim de semana, passado, 30 vs. 50 min, buffer antes/depois, hold ativo vs. expirado, cancelado e período multi-dia.
+- **8 testes unitários de guardrails** ([tests/guardrails.test.ts](tests/guardrails.test.ts)): detecção clínica com e sem acento (sem falso positivo), validação de confirmação explícita em código, extração de horários e anti-alucinação (inclusive quando a tool apenas pediu confirmação).
+- **11 testes de integração e concorrência real no PostgreSQL** ([tests/booking.integration.test.ts](tests/booking.integration.test.ts)): 2 requisições simultâneas (`Promise.all`), retry idempotente, rejeição de reuso de chave de idempotência em outra reserva, guardrail de 2 turnos, hold expirado, cancelamento, remarcação para ocupado preservando original, isolamento entre pacientes, grade de slots (rejeita `09:17`), bloqueio de sobreposição do mesmo paciente entre médicos diferentes e bloqueio de cancelar/remarcar consulta passada.
+- **12 testes do agente com `MockLanguageModelV4`** ([tests/agent.test.ts](tests/agent.test.ts)): fluxo 2 turnos para agendar, cancelar e remarcar, recusa sem "sim", recusa de `marcar_consulta` no código sem confirmação explícita, bloqueio de alucinação, rejeição de sábado, bloqueio clínico pré-LLM, silenciamento pós-transferência até `/resume`, isolamento de paciente, troca de horário no hold (`13:00 → 13:30`) sem auto-conflito e listagem sem falso positivo.
 - **4 testes da API Hono** ([tests/http.test.ts](tests/http.test.ts)): healthcheck, validação Zod (`400`) e fluxo HTTP completo.
 - **16 conversas roteirizadas no eval** ([eval/scenarios.ts](eval/scenarios.ts)): **16/16 (100%)** no modo determinístico, cobrindo todos os exemplos do enunciado da Analu + casos de borda.
 
@@ -164,16 +165,18 @@ bun run eval --mode=google
 
 ## Custo aproximado por conversa e latência
 
-Com base nos preços públicos de referência do **`gemini-2.5-flash`** (US\$ 0,30 / 1M tokens de entrada e US\$ 2,50 / 1M tokens de saída):
+Medições reais coletadas executando a suíte de **16 conversas** (`bun run eval --mode=google`) contra **`gemini-3.5-flash-lite`** (preço de referência: US\$ 0,10 / 1M tokens de entrada e US\$ 0,40 / 1M tokens de saída) + PostgreSQL remoto no Neon (São Paulo):
 
-| Perfil de conversa | Turnos | Tokens médios (in / out) | Custo estimado / conversa | Latência esperada (Gemini Flash) |
-|---|---|---|---|---|
-| Pergunta clínica bloqueada no código | 1 | 0 / 0 *(pré-LLM)* | **\$0,000000** | ~500–600 ms *(apenas persistência)* |
-| Consulta de disponibilidade / transferência | 1–2 | ~1.500 / ~200 | **~\$0,00095** | ~1,2 – 2,5 s |
-| Agendamento completo (horários → hold → "sim" → confirmação) | 2–3 | ~3.500 / ~450 | **~\$0,00218** | ~3,0 – 5,5 s *(soma dos turnos)* |
+| Métrica | Modo real (`--mode=google`, `gemini-3.5-flash-lite`) | Modo offline (`--mode=mock`) |
+|---|---|---|
+| Taxa de aprovação | **16/16 (100%)** | **16/16 (100%)** |
+| Latência média por conversa *(soma dos turnos)* | **9,76 s** *(490–584 ms nos bloqueios clínicos pré-LLM)* | **2,01 s** |
+| Latência p95 por conversa | **24,51 s** *(conversas multi-turno com múltiplos tool calls)* | **5,26 s** |
+| Tokens totais (16 conversas) | **146.035 in / 3.262 out** | 14.000 in / 3.200 out |
+| Custo médio estimado por conversa | **\$0,000994** *(~US\$ 0,001 / atendimento)* | \$0,000168 *(simulado)* |
 
-- No eval offline (`bun run eval --mode=mock`, 16 conversas contra PostgreSQL remoto no Neon São Paulo): **16/16 passaram (100%)**, latência média **~1,7 s/conversa** (p95 ~4,2 s, dominada pelos round-trips de banco remoto) e custo médio estimado equivalente de **\$0,00072/conversa**.
-- Para medir os números reais da sua chave do Gemini, basta rodar `bun run eval --mode=google` — o script imprime acurácia, latência média/p95, tokens totais e custo médio por conversa diretamente no terminal.
+- **Observação de engenharia:** as perguntas clínicas (`05` e `06`) são interceptadas antes da chamada à LLM, custando **\$0,00** e respondendo em **~500 ms**. Já conversas de 2–3 turnos com tool calling (`01`, `10`, `13`, `14`) ficam em torno de **\$0,001 a \$0,0015** por atendimento.
+- Para reproduzir os números na sua chave do Gemini, basta rodar `bun run eval --mode=google`.
 
 ---
 

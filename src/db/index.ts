@@ -12,7 +12,9 @@ export function getSqlClient(): Sql {
   if (!sqlClient) {
     sqlClient = postgres(requireDatabaseUrl(), {
       max: 10,
-      idle_timeout: 20,
+      idle_timeout: 60,
+      connect_timeout: 30,
+      max_lifetime: 60 * 5,
       prepare: false,
       onnotice: () => {},
     });

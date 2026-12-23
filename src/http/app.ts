@@ -7,11 +7,21 @@ import type { ConversationService } from "../services/conversation.service.ts";
 
 const createConversationSchema = z.object({
   patientName: z.string().trim().min(2, "Informe o nome do paciente."),
-  patientPhone: z.string().trim().min(8, "Informe um telefone válido."),
+  patientPhone: z
+    .string()
+    .trim()
+    .refine((v) => {
+      const digits = v.replace(/\D/g, "").length;
+      return digits >= 8 && digits <= 15;
+    }, "Informe um telefone válido (8 a 15 dígitos)."),
 });
 
 const sendMessageSchema = z.object({
-  message: z.string().trim().min(1, "A mensagem não pode estar vazia."),
+  message: z
+    .string()
+    .trim()
+    .min(1, "A mensagem não pode estar vazia.")
+    .max(2000, "A mensagem deve ter no máximo 2000 caracteres."),
 });
 
 const uuidParamSchema = z.object({
@@ -40,7 +50,8 @@ export function createApp(deps: AppDeps): Hono {
       );
     }
 
-    console.error("Unhandled HTTP error:", err.message);
+    // Log only the error type: DB error messages may contain query params (e.g. phone numbers).
+    console.error("Unhandled HTTP error:", err.name);
     return c.json(
       {
         error: {

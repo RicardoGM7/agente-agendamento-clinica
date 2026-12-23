@@ -78,6 +78,7 @@ export const conversations = pgTable("conversations", {
     .default("active"),
   handoffReason: text("handoff_reason"),
   handoffSummary: text("handoff_summary"),
+  pendingActionJson: text("pending_action_json"),
   turnCount: integer("turn_count").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()

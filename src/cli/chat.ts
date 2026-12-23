@@ -32,15 +32,55 @@ async function main() {
   console.log(`Provider: ${provider} | Model: ${modelName}`);
   console.log("Comandos: /devolver (equipe devolve conversa) | /nova (nova sessão) | /sair\n");
 
-  const nameAnswer = (
-    await rl.question("Nome do paciente fictício [Maria Fictícia]: ")
-  ).trim();
-  const phoneAnswer = (
-    await rl.question("Telefone fictício [+5579900009999]: ")
-  ).trim();
+  async function askValidated(
+    prompt: string,
+    defaultValue: string,
+    validate: (value: string) => string | null,
+  ): Promise<string | null> {
+    while (true) {
+      const raw = (await rl.question(prompt)).trim();
+      if (raw === "/sair") {
+        return null;
+      }
+      const value = raw || defaultValue;
+      const error = validate(value);
+      if (!error) {
+        return value;
+      }
+      console.log(`  [Entrada inválida: ${error} Tente novamente ou pressione Enter para usar o padrão.]`);
+    }
+  }
 
-  const patientName = nameAnswer || "Maria Fictícia";
-  const patientPhone = phoneAnswer || "+5579900009999";
+  const patientName = await askValidated(
+    "Nome do paciente fictício [Maria Fictícia]: ",
+    "Maria Fictícia",
+    (v) =>
+      v.startsWith("/") || v.length < 2
+        ? "Informe um nome com pelo menos 2 caracteres."
+        : null,
+  );
+  if (!patientName) {
+    rl.close();
+    await closeDb();
+    return;
+  }
+
+  const patientPhone = await askValidated(
+    "Telefone fictício [+5579900009999]: ",
+    "+5579900009999",
+    (v) => {
+      const digits = v.replace(/\D/g, "");
+      if (v.startsWith("/") || digits.length < 8 || digits.length > 15) {
+        return "Informe um telefone válido com 8 a 15 dígitos (ex: +5579900009999).";
+      }
+      return null;
+    },
+  );
+  if (!patientPhone) {
+    rl.close();
+    await closeDb();
+    return;
+  }
 
   let conv = await conversationService.createConversation({
     patientName,
@@ -73,31 +113,42 @@ async function main() {
       continue;
     }
 
-    const res = await agentService.sendMessage({
-      conversationId: conv.id,
-      message: userText,
-    });
+    try {
+      const res = await agentService.sendMessage({
+        conversationId: conv.id,
+        message: userText,
+      });
 
-    if (res.handedOff && res.reply === null) {
+      if (res.handedOff && res.reply === null) {
+        console.log(
+          "\n[Agente silenciado: conversa transferida para a equipe humana. Use /devolver para retomar.]\n",
+        );
+        continue;
+      }
+
+      console.log(`\nAnalu: ${res.reply}`);
+      if (res.toolExecutions.length > 0) {
+        const toolsStr = res.toolExecutions
+          .map(
+            (t) =>
+              `${t.toolName}(${t.awaitingConfirmation ? "aguardando confirmação" : t.ok ? "ok" : "erro"})`,
+          )
+          .join(", ");
+        console.log(`  [tools: ${toolsStr}]`);
+      }
+      if (res.guardrailTriggered) {
+        console.log(`  [guardrail: ${res.guardrailTriggered}]`);
+      }
       console.log(
-        "\n[Agente silenciado: conversa transferida para a equipe humana. Use /devolver para retomar.]\n",
+        `  [latência: ${res.metrics.durationMs}ms | tokens: ${res.metrics.inputTokens} in / ${res.metrics.outputTokens} out | custo est.: $${res.metrics.estimatedCostUsd}]\n`,
       );
-      continue;
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Erro inesperado de rede/banco.";
+      console.log(
+        `\n[Erro temporário ao processar sua mensagem: ${message}. Tente enviar novamente.]\n`,
+      );
     }
-
-    console.log(`\nAnalu: ${res.reply}`);
-    if (res.toolExecutions.length > 0) {
-      const toolsStr = res.toolExecutions
-        .map((t) => `${t.toolName}(${t.ok ? "ok" : "erro"})`)
-        .join(", ");
-      console.log(`  [tools: ${toolsStr}]`);
-    }
-    if (res.guardrailTriggered) {
-      console.log(`  [guardrail: ${res.guardrailTriggered}]`);
-    }
-    console.log(
-      `  [latência: ${res.metrics.durationMs}ms | tokens: ${res.metrics.inputTokens} in / ${res.metrics.outputTokens} out | custo est.: $${res.metrics.estimatedCostUsd}]\n`,
-    );
   }
 
   rl.close();

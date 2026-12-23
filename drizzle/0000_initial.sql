@@ -38,10 +38,14 @@ CREATE TABLE IF NOT EXISTS conversations (
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'handed_off')),
   handoff_reason TEXT,
   handoff_summary TEXT,
+  pending_action_json TEXT,
   turn_count INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE conversations
+  ADD COLUMN IF NOT EXISTS pending_action_json TEXT;
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

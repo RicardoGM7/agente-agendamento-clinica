@@ -9,6 +9,7 @@ import {
 } from "../db/schema.ts";
 import { NotFoundError } from "./errors.ts";
 import {
+  addDaysToDateString,
   addMinutes,
   expandDateRange,
   formatClinicDisplay,
@@ -17,6 +18,9 @@ import {
   parseClinicDateTime,
   toClinicDateString,
 } from "./time.ts";
+
+/** All offered slots start on this grid, relative to the start of each working block. */
+export const SLOT_STEP_MIN = 30;
 
 export interface WorkingBlock {
   startTime: string;
@@ -89,7 +93,7 @@ export function calculateAvailableSlots(
     bufferMin,
     existingAppointments,
     now,
-    slotStepMin = 30,
+    slotStepMin = SLOT_STEP_MIN,
   } = input;
 
   if (workingBlocks.length === 0) {
@@ -168,6 +172,30 @@ export function fitsInsideWorkingBlocks(
   });
 }
 
+/**
+ * Backend guarantee that a requested start time is one of the slots the engine
+ * would offer (e.g. 09:00 or 09:30), so the LLM cannot invent 09:17.
+ */
+export function isAlignedToSlotGrid(
+  startsAt: Date,
+  workingBlocks: WorkingBlock[],
+  slotStepMin = SLOT_STEP_MIN,
+): boolean {
+  const dateStr = toClinicDateString(startsAt);
+
+  return workingBlocks.some((block) => {
+    const blockStart = parseClinicDateTime(dateStr, block.startTime);
+    const blockEnd = parseClinicDateTime(dateStr, block.endTime);
+    const offsetMin = (startsAt.getTime() - blockStart.getTime()) / 60_000;
+    return (
+      startsAt.getTime() >= blockStart.getTime() &&
+      startsAt.getTime() < blockEnd.getTime() &&
+      Number.isInteger(offsetMin) &&
+      offsetMin % slotStepMin === 0
+    );
+  });
+}
+
 export interface AvailabilityRangeResult {
   professional: {
     id: string;
@@ -226,7 +254,7 @@ export class AvailabilityService {
       .where(eq(workingHours.professionalId, professional.id));
 
     const rangeStart = parseClinicDateTime(firstDate, "00:00");
-    const rangeEnd = parseClinicDateTime(lastDate, "23:59");
+    const rangeEnd = parseClinicDateTime(addDaysToDateString(lastDate, 1), "00:00");
 
     const existing = await this.db
       .select({

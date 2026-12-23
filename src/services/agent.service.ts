@@ -1,4 +1,4 @@
-import { generateText, isStepCount, type LanguageModel } from "ai";
+import { generateText, hasToolCall, isStepCount, type LanguageModel } from "ai";
 import {
   CLINICAL_SAFE_REPLY,
   enforceActionClaimGuardrail,
@@ -9,12 +9,19 @@ import { estimateCostUsd } from "../ai/provider.ts";
 import { buildSystemPrompt } from "../ai/system-prompt.ts";
 import { createAgentTools } from "../ai/tools.ts";
 import type { Database } from "../db/index.ts";
-import { professionals, services } from "../db/schema.ts";
+import {
+  professionals,
+  services,
+  type ConversationMessage,
+} from "../db/schema.ts";
 import { SEED_IDS } from "../db/seed.ts";
 import type { AvailabilityService } from "../domain/availability.ts";
 import { formatClinicDisplay, toClinicDateString } from "../domain/time.ts";
 import type { BookingService } from "./booking.service.ts";
-import type { ConversationService } from "./conversation.service.ts";
+import {
+  parsePendingAction,
+  type ConversationService,
+} from "./conversation.service.ts";
 
 export interface TurnMetrics {
   durationMs: number;
@@ -53,6 +60,36 @@ function extractTokenCount(value: unknown): number {
     }
   }
   return 0;
+}
+
+const HANDOFF_REPLY =
+  "Transferi sua conversa para a equipe da clínica. Em breve uma pessoa vai continuar o seu atendimento por aqui.";
+const DEFAULT_REPLY =
+  "Como posso ajudar você com o seu agendamento na Clínica Horizonte Saúde?";
+
+function getPreviousTurnSucceededTools(history: ConversationMessage[]): string[] {
+  const lastAssistant = [...history].reverse().find((m) => m.role === "assistant");
+  if (!lastAssistant?.toolCallsJson) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(lastAssistant.toolCallsJson);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter(
+        (r): r is ToolExecutionRecord =>
+          typeof r === "object" &&
+          r !== null &&
+          (r as ToolExecutionRecord).ok === true &&
+          (r as ToolExecutionRecord).awaitingConfirmation !== true &&
+          typeof (r as ToolExecutionRecord).toolName === "string",
+      )
+      .map((r) => r.toolName);
+  } catch {
+    return [];
+  }
 }
 
 export class AgentService {
@@ -132,11 +169,19 @@ export class AgentService {
       };
     }
 
-    const [profList, serviceList, history] = await Promise.all([
-      this.deps.db.select().from(professionals),
-      this.deps.db.select().from(services),
-      this.deps.conversationService.listMessages(conversation.id),
-    ]);
+    const [profList, serviceList, history, activeHolds, confirmedAppointments] =
+      await Promise.all([
+        this.deps.db.select().from(professionals),
+        this.deps.db.select().from(services),
+        this.deps.conversationService.listMessages(conversation.id),
+        this.deps.bookingService.listActiveHolds(conversation.patientPhone, now),
+        this.deps.bookingService.listPatientAppointments(
+          conversation.patientPhone,
+          now,
+        ),
+      ]);
+
+    const pendingAction = parsePendingAction(conversation.pendingActionJson);
 
     const systemPrompt = buildSystemPrompt({
       clinicName: SEED_IDS.clinicName,
@@ -145,6 +190,9 @@ export class AgentService {
       patientName: conversation.patientName,
       professionals: profList,
       services: serviceList,
+      activeHolds,
+      confirmedAppointments,
+      pendingAction,
     });
 
     const toolExecutions: ToolExecutionRecord[] = [];
@@ -156,6 +204,8 @@ export class AgentService {
       patientName: conversation.patientName,
       patientPhone: conversation.patientPhone,
       currentTurn,
+      userMessage: trimmedMessage,
+      pendingAction,
       now,
       onToolExecuted: (record) => {
         toolExecutions.push(record);
@@ -172,18 +222,22 @@ export class AgentService {
       system: systemPrompt,
       messages,
       tools,
-      stopWhen: isStepCount(6),
+      // Stop the loop right after a handoff: the agent must not keep acting.
+      stopWhen: [isStepCount(6), hasToolCall("transferir_para_humano")],
     });
 
     // Guardrail in code: verify the model did not hallucinate a booking/cancel/reschedule/handoff.
-    const checked = enforceActionClaimGuardrail(result.text.trim(), toolExecutions);
-    const finalReply =
-      checked.text ||
-      "Como posso ajudar você com o seu agendamento na Clínica Horizonte Saúde?";
-
     const handedOff = toolExecutions.some(
       (t) => t.toolName === "transferir_para_humano" && t.ok,
     );
+    const checked = enforceActionClaimGuardrail(result.text.trim(), toolExecutions, {
+      previousTurnSucceededTools: getPreviousTurnSucceededTools(history),
+      confirmedTimes: confirmedAppointments.map((a) => a.startsAt.slice(11, 16)),
+      hasPendingHold:
+        activeHolds.length > 0 ||
+        toolExecutions.some((t) => t.toolName === "propor_agendamento" && t.ok),
+    });
+    const finalReply = checked.text || (handedOff ? HANDOFF_REPLY : DEFAULT_REPLY);
 
     await this.deps.conversationService.appendMessage(
       conversation.id,

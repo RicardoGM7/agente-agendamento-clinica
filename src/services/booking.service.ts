@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Database } from "../db/index.ts";
 import {
   appointments,
@@ -8,7 +8,12 @@ import {
   workingHours,
   type Appointment,
 } from "../db/schema.ts";
-import { fitsInsideWorkingBlocks } from "../domain/availability.ts";
+import {
+  fitsInsideWorkingBlocks,
+  intervalsOverlap,
+  isAlignedToSlotGrid,
+  isAppointmentBlocking,
+} from "../domain/availability.ts";
 import {
   ConflictError,
   ForbiddenError,
@@ -25,6 +30,7 @@ import {
 } from "../domain/time.ts";
 
 type DbTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+type DbExecutor = Database | DbTransaction;
 
 function getPgErrorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") {
@@ -48,9 +54,6 @@ function isExclusionViolation(error: unknown): boolean {
   return getPgErrorCode(error) === "23P01";
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  return getPgErrorCode(error) === "23505";
-}
 
 export interface BookingSummary {
   appointmentId: string;
@@ -188,6 +191,22 @@ export class BookingService {
 
       await this.lockProfessionalAndExpireHolds(tx, professional.id, now);
 
+      // If the same conversation already has an active hold, release it so the
+      // patient can switch to an adjacent slot (e.g. 13:00 -> 13:30) without
+      // colliding with their own previous unconfirmed hold.
+      if (input.conversationId) {
+        await tx
+          .update(appointments)
+          .set({ status: "cancelled", updatedAt: now })
+          .where(
+            and(
+              eq(appointments.conversationId, input.conversationId),
+              eq(appointments.patientPhone, input.patientPhone),
+              eq(appointments.status, "held"),
+            ),
+          );
+      }
+
       const dateStr = toClinicDateString(input.startsAt);
       const weekday = getClinicWeekday(dateStr);
       const dayBlocks = await tx
@@ -209,8 +228,21 @@ export class BookingService {
         );
       }
 
+      if (!isAlignedToSlotGrid(input.startsAt, dayBlocks)) {
+        throw new ValidationError(
+          "Horário inválido: escolha um dos horários retornados pela consulta de disponibilidade.",
+        );
+      }
+
       const endsAt = addMinutes(input.startsAt, service.durationMin);
       const blockedEndsAt = addMinutes(endsAt, professional.bufferMin);
+
+      await this.assertPatientHasNoOverlap(tx, {
+        patientPhone: input.patientPhone,
+        startsAt: input.startsAt,
+        endsAt,
+        now,
+      });
       const holdExpiresAt = addMinutes(now, ttlMinutes);
 
       try {
@@ -263,25 +295,9 @@ export class BookingService {
 
     return this.db.transaction(async (tx) => {
       // 1. Check idempotency key first so retries never duplicate or fail.
-      const [existingKey] = await tx
-        .select()
-        .from(idempotencyKeys)
-        .where(eq(idempotencyKeys.key, input.idempotencyKey))
-        .limit(1);
-
-      if (existingKey) {
-        const replay = await this.loadSummaryById(tx, existingKey.appointmentId);
-        if (!replay) {
-          throw new NotFoundError(
-            "Agendamento associado à chave de idempotência não encontrado.",
-          );
-        }
-        if (replay.patientPhone !== input.patientPhone) {
-          throw new ForbiddenError(
-            "Você não tem permissão para acessar esta confirmação.",
-          );
-        }
-        return { booking: replay.summary, idempotentReplay: true };
+      const earlyReplay = await this.findIdempotentReplay(tx, input);
+      if (earlyReplay) {
+        return earlyReplay;
       }
 
       // 2. Load the hold and verify patient ownership before acquiring lock.
@@ -300,6 +316,13 @@ export class BookingService {
       }
 
       await this.lockProfessionalAndExpireHolds(tx, initialHold.professionalId, now);
+
+      // A concurrent retry with the same key may have committed while we waited
+      // for the advisory lock: re-check so it returns the same result (no conflict).
+      const lateReplay = await this.findIdempotentReplay(tx, input);
+      if (lateReplay) {
+        return lateReplay;
+      }
 
       // 3. Re-read after lock + expiration sweep to ensure fresh state.
       const [hold] = await tx
@@ -375,22 +398,42 @@ export class BookingService {
             "Conflito detectado ao confirmar o agendamento. Escolha outro horário.",
           );
         }
-        if (isUniqueViolation(error)) {
-          const [keyRow] = await tx
-            .select()
-            .from(idempotencyKeys)
-            .where(eq(idempotencyKeys.key, input.idempotencyKey))
-            .limit(1);
-          if (keyRow) {
-            const loaded = await this.loadSummaryById(tx, keyRow.appointmentId);
-            if (loaded && loaded.patientPhone === input.patientPhone) {
-              return { booking: loaded.summary, idempotentReplay: true };
-            }
-          }
-        }
         throw error;
       }
     });
+  }
+
+  async listActiveHolds(
+    patientPhone: string,
+    now = new Date(),
+  ): Promise<BookingSummary[]> {
+    const rows = await this.db
+      .select({
+        appointment: appointments,
+        professionalName: professionals.name,
+        serviceName: services.name,
+        durationMin: services.durationMin,
+      })
+      .from(appointments)
+      .innerJoin(professionals, eq(appointments.professionalId, professionals.id))
+      .innerJoin(services, eq(appointments.serviceId, services.id))
+      .where(
+        and(
+          eq(appointments.patientPhone, patientPhone),
+          eq(appointments.status, "held"),
+          gt(appointments.holdExpiresAt, now),
+        ),
+      )
+      .orderBy(asc(appointments.createdAt));
+
+    return rows.map((row) =>
+      this.toSummary(
+        row.appointment,
+        row.professionalName,
+        row.serviceName,
+        row.durationMin,
+      ),
+    );
   }
 
   async listPatientAppointments(
@@ -426,39 +469,39 @@ export class BookingService {
     );
   }
 
+  async previewCancellation(input: CancelAppointmentInput): Promise<BookingSummary> {
+    const now = input.now ?? new Date();
+    const { summary } = await this.validateCancellation(this.db, input, now);
+    return summary;
+  }
+
+  async previewReschedule(input: RescheduleAppointmentInput): Promise<{
+    current: BookingSummary;
+    newStartsAtIso: string;
+    newDisplay: string;
+  }> {
+    const now = input.now ?? new Date();
+    const validated = await this.validateReschedule(this.db, input, now, true);
+    return {
+      current: validated.currentSummary,
+      newStartsAtIso: formatClinicIso(input.newStartsAt),
+      newDisplay: formatClinicDisplay(input.newStartsAt),
+    };
+  }
+
   async cancelAppointment(input: CancelAppointmentInput): Promise<BookingSummary> {
     const now = input.now ?? new Date();
 
     return this.db.transaction(async (tx) => {
-      const [appt] = await tx
-        .select()
-        .from(appointments)
-        .where(eq(appointments.id, input.appointmentId))
-        .limit(1);
-
-      if (!appt) {
-        throw new NotFoundError("Consulta não encontrada.");
-      }
-
-      if (appt.patientPhone !== input.patientPhone) {
-        throw new ForbiddenError("Você só pode cancelar suas próprias consultas.");
-      }
-
-      if (appt.status === "cancelled") {
-        throw new ConflictError("Esta consulta já foi cancelada.");
-      }
-      if (appt.status === "expired") {
-        throw new ConflictError("Esta reserva já expirou.");
-      }
-
-      await this.lockProfessionalAndExpireHolds(tx, appt.professionalId, now);
+      const { appointment } = await this.validateCancellation(tx, input, now);
+      await this.lockProfessionalAndExpireHolds(tx, appointment.professionalId, now);
 
       await tx
         .update(appointments)
         .set({ status: "cancelled", updatedAt: now })
-        .where(eq(appointments.id, appt.id));
+        .where(eq(appointments.id, appointment.id));
 
-      const loaded = await this.loadSummaryById(tx, appt.id);
+      const loaded = await this.loadSummaryById(tx, appointment.id);
       if (!loaded) {
         throw new Error("Failed to load cancelled appointment summary.");
       }
@@ -471,73 +514,9 @@ export class BookingService {
   ): Promise<BookingSummary> {
     const now = input.now ?? new Date();
 
-    if (Number.isNaN(input.newStartsAt.getTime())) {
-      throw new ValidationError("Novo horário inválido.");
-    }
-    if (input.newStartsAt.getTime() <= now.getTime()) {
-      throw new ValidationError("Não é possível remarcar para um horário no passado.");
-    }
-
     return this.db.transaction(async (tx) => {
-      const [appt] = await tx
-        .select()
-        .from(appointments)
-        .where(eq(appointments.id, input.appointmentId))
-        .limit(1);
-
-      if (!appt) {
-        throw new NotFoundError("Consulta não encontrada.");
-      }
-
-      if (appt.patientPhone !== input.patientPhone) {
-        throw new ForbiddenError("Você só pode remarcar suas próprias consultas.");
-      }
-
-      if (appt.status !== "confirmed") {
-        throw new ConflictError("Apenas consultas confirmadas podem ser remarcadas.");
-      }
-
-      const [professional] = await tx
-        .select()
-        .from(professionals)
-        .where(eq(professionals.id, appt.professionalId))
-        .limit(1);
-
-      const [service] = await tx
-        .select()
-        .from(services)
-        .where(eq(services.id, appt.serviceId))
-        .limit(1);
-
-      if (!professional || !service) {
-        throw new NotFoundError("Profissional ou serviço associado não encontrado.");
-      }
-
-      await this.lockProfessionalAndExpireHolds(tx, professional.id, now);
-
-      const dateStr = toClinicDateString(input.newStartsAt);
-      const weekday = getClinicWeekday(dateStr);
-      const dayBlocks = await tx
-        .select({
-          startTime: workingHours.startTime,
-          endTime: workingHours.endTime,
-        })
-        .from(workingHours)
-        .where(
-          and(
-            eq(workingHours.professionalId, professional.id),
-            eq(workingHours.weekday, weekday),
-          ),
-        );
-
-      if (!fitsInsideWorkingBlocks(input.newStartsAt, service.durationMin, dayBlocks)) {
-        throw new ValidationError(
-          "O novo horário está fora do expediente ou durante o almoço. Sua consulta original foi mantida.",
-        );
-      }
-
-      const newEndsAt = addMinutes(input.newStartsAt, service.durationMin);
-      const newBlockedEndsAt = addMinutes(newEndsAt, professional.bufferMin);
+      const { appointment, professional, service, newEndsAt, newBlockedEndsAt } =
+        await this.validateReschedule(tx, input, now, false);
 
       try {
         // Atomic UPDATE: if EXCLUDE USING gist rejects the new range, PostgreSQL
@@ -550,7 +529,7 @@ export class BookingService {
             blockedEndsAt: newBlockedEndsAt,
             updatedAt: now,
           })
-          .where(eq(appointments.id, appt.id))
+          .where(eq(appointments.id, appointment.id))
           .returning();
 
         if (!updated) {
@@ -572,6 +551,266 @@ export class BookingService {
         throw error;
       }
     });
+  }
+
+  private async validateCancellation(
+    exec: DbExecutor,
+    input: CancelAppointmentInput,
+    now: Date,
+  ) {
+    const [row] = await exec
+      .select({
+        appointment: appointments,
+        professionalName: professionals.name,
+        serviceName: services.name,
+        durationMin: services.durationMin,
+      })
+      .from(appointments)
+      .innerJoin(professionals, eq(appointments.professionalId, professionals.id))
+      .innerJoin(services, eq(appointments.serviceId, services.id))
+      .where(eq(appointments.id, input.appointmentId))
+      .limit(1);
+
+    if (!row) {
+      throw new NotFoundError("Consulta não encontrada.");
+    }
+    if (row.appointment.patientPhone !== input.patientPhone) {
+      throw new ForbiddenError("Você só pode cancelar suas próprias consultas.");
+    }
+    if (row.appointment.status === "cancelled") {
+      throw new ConflictError("Esta consulta já foi cancelada.");
+    }
+    if (row.appointment.status === "expired") {
+      throw new ConflictError("Esta reserva já expirou.");
+    }
+    if (
+      row.appointment.status === "confirmed" &&
+      row.appointment.startsAt.getTime() <= now.getTime()
+    ) {
+      throw new ConflictError("Não é possível cancelar uma consulta que já aconteceu.");
+    }
+
+    return {
+      appointment: row.appointment,
+      summary: this.toSummary(
+        row.appointment,
+        row.professionalName,
+        row.serviceName,
+        row.durationMin,
+      ),
+    };
+  }
+
+  private async validateReschedule(
+    exec: DbExecutor,
+    input: RescheduleAppointmentInput,
+    now: Date,
+    isPreview: boolean,
+  ) {
+    if (Number.isNaN(input.newStartsAt.getTime())) {
+      throw new ValidationError("Novo horário inválido.");
+    }
+    if (input.newStartsAt.getTime() <= now.getTime()) {
+      throw new ValidationError("Não é possível remarcar para um horário no passado.");
+    }
+
+    const [row] = await exec
+      .select({
+        appointment: appointments,
+        professional: professionals,
+        service: services,
+      })
+      .from(appointments)
+      .innerJoin(professionals, eq(appointments.professionalId, professionals.id))
+      .innerJoin(services, eq(appointments.serviceId, services.id))
+      .where(eq(appointments.id, input.appointmentId))
+      .limit(1);
+
+    if (!row) {
+      throw new NotFoundError("Consulta não encontrada.");
+    }
+    if (row.appointment.patientPhone !== input.patientPhone) {
+      throw new ForbiddenError("Você só pode remarcar suas próprias consultas.");
+    }
+    if (row.appointment.status !== "confirmed") {
+      throw new ConflictError("Apenas consultas confirmadas podem ser remarcadas.");
+    }
+    if (row.appointment.startsAt.getTime() <= now.getTime()) {
+      throw new ConflictError("Não é possível remarcar uma consulta que já aconteceu.");
+    }
+
+    if (!isPreview) {
+      await this.lockProfessionalAndExpireHolds(
+        exec as DbTransaction,
+        row.professional.id,
+        now,
+      );
+    }
+
+    const dayBlocks = await exec
+      .select({
+        startTime: workingHours.startTime,
+        endTime: workingHours.endTime,
+      })
+      .from(workingHours)
+      .where(
+        and(
+          eq(workingHours.professionalId, row.professional.id),
+          eq(workingHours.weekday, getClinicWeekday(toClinicDateString(input.newStartsAt))),
+        ),
+      );
+
+    if (!fitsInsideWorkingBlocks(input.newStartsAt, row.service.durationMin, dayBlocks)) {
+      throw new ValidationError(
+        "O novo horário está fora do expediente ou durante o almoço. Sua consulta original foi mantida.",
+      );
+    }
+    if (!isAlignedToSlotGrid(input.newStartsAt, dayBlocks)) {
+      throw new ValidationError(
+        "Novo horário inválido: escolha um dos horários retornados pela consulta de disponibilidade. Sua consulta original foi mantida.",
+      );
+    }
+
+    const newEndsAt = addMinutes(input.newStartsAt, row.service.durationMin);
+    const newBlockedEndsAt = addMinutes(newEndsAt, row.professional.bufferMin);
+
+    if (isPreview) {
+      const profExisting = await exec
+        .select({
+          startsAt: appointments.startsAt,
+          endsAt: appointments.endsAt,
+          blockedEndsAt: appointments.blockedEndsAt,
+          status: appointments.status,
+          holdExpiresAt: appointments.holdExpiresAt,
+        })
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.professionalId, row.professional.id),
+            ne(appointments.id, row.appointment.id),
+            inArray(appointments.status, ["held", "confirmed"]),
+            lt(appointments.startsAt, newBlockedEndsAt),
+            gt(appointments.blockedEndsAt, input.newStartsAt),
+          ),
+        );
+
+      const hasConflict = profExisting.some(
+        (other) =>
+          isAppointmentBlocking(other, now) &&
+          intervalsOverlap(
+            input.newStartsAt,
+            newBlockedEndsAt,
+            other.startsAt,
+            other.blockedEndsAt,
+          ),
+      );
+      if (hasConflict) {
+        throw new ConflictError(
+          "O novo horário escolhido já está ocupado. Sua consulta original foi mantida.",
+        );
+      }
+    }
+
+    await this.assertPatientHasNoOverlap(exec, {
+      patientPhone: input.patientPhone,
+      startsAt: input.newStartsAt,
+      endsAt: newEndsAt,
+      now,
+      excludeAppointmentId: row.appointment.id,
+    });
+
+    return {
+      appointment: row.appointment,
+      professional: row.professional,
+      service: row.service,
+      newEndsAt,
+      newBlockedEndsAt,
+      currentSummary: this.toSummary(
+        row.appointment,
+        row.professional.name,
+        row.service.name,
+        row.service.durationMin,
+      ),
+    };
+  }
+
+  private async findIdempotentReplay(
+    tx: DbTransaction,
+    input: ConfirmHoldInput,
+  ): Promise<ConfirmHoldResult | null> {
+    const [existingKey] = await tx
+      .select()
+      .from(idempotencyKeys)
+      .where(eq(idempotencyKeys.key, input.idempotencyKey))
+      .limit(1);
+
+    if (!existingKey) {
+      return null;
+    }
+
+    // A key is bound to exactly one hold: reusing it for another hold must never
+    // silently return the old booking instead of confirming the new one.
+    if (existingKey.appointmentId !== input.holdId) {
+      throw new ConflictError(
+        "Esta chave de idempotência já foi usada para outra reserva.",
+      );
+    }
+
+    const replay = await this.loadSummaryById(tx, existingKey.appointmentId);
+    if (!replay) {
+      throw new NotFoundError(
+        "Agendamento associado à chave de idempotência não encontrado.",
+      );
+    }
+    if (replay.patientPhone !== input.patientPhone) {
+      throw new ForbiddenError(
+        "Você não tem permissão para acessar esta confirmação.",
+      );
+    }
+    return { booking: replay.summary, idempotentReplay: true };
+  }
+
+  /**
+   * The EXCLUDE constraint is per professional; this rule prevents the same
+   * patient from holding/booking two overlapping slots with different professionals.
+   */
+  private async assertPatientHasNoOverlap(
+    tx: DbExecutor,
+    params: {
+      patientPhone: string;
+      startsAt: Date;
+      endsAt: Date;
+      now: Date;
+      excludeAppointmentId?: string;
+    },
+  ): Promise<void> {
+    const [overlap] = await tx
+      .select({ id: appointments.id })
+      .from(appointments)
+      .where(
+        and(
+          eq(appointments.patientPhone, params.patientPhone),
+          lt(appointments.startsAt, params.endsAt),
+          gt(appointments.endsAt, params.startsAt),
+          or(
+            eq(appointments.status, "confirmed"),
+            and(
+              inArray(appointments.status, ["held"]),
+              gt(appointments.holdExpiresAt, params.now),
+            ),
+          ),
+          params.excludeAppointmentId
+            ? ne(appointments.id, params.excludeAppointmentId)
+            : undefined,
+        ),
+      )
+      .limit(1);
+
+    if (overlap) {
+      throw new ConflictError(
+        "Você já tem uma consulta ou reserva nesse mesmo horário.",
+      );
+    }
   }
 
   private async loadSummaryById(

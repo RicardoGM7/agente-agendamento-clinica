@@ -1,27 +1,15 @@
 import { z } from "zod";
 
-const envSchema = z
-  .object({
-    DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
-    PORT: z.coerce.number().int().min(1).max(65535).default(3000),
-    TIMEZONE: z.string().default("America/Sao_Paulo"),
-    HOLD_TTL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
-    LLM_PROVIDER: z.enum(["google", "mock"]).default("google"),
-    LLM_MODEL: z.string().min(1).default("gemini-2.5-flash"),
-    GOOGLE_GENERATIVE_AI_API_KEY: z.string().optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (
-      data.LLM_PROVIDER === "google" &&
-      (!data.GOOGLE_GENERATIVE_AI_API_KEY ||
-        data.GOOGLE_GENERATIVE_AI_API_KEY.trim() === "")
-    ) {
-      // Only enforce API key when actually running the Google provider in app code;
-      // scripts like db:migrate and db:seed do not require an LLM key.
-      return;
-    }
-    void ctx;
-  });
+// The clinic timezone is intentionally fixed to America/Sao_Paulo (UTC-03:00)
+// in src/domain/time.ts, so it is not configurable via environment.
+const envSchema = z.object({
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  HOLD_TTL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+  LLM_PROVIDER: z.enum(["google", "mock"]).default("google"),
+  LLM_MODEL: z.string().min(1).default("gemini-3.5-flash-lite"),
+  GOOGLE_GENERATIVE_AI_API_KEY: z.string().optional(),
+});
 
 export type Env = z.infer<typeof envSchema>;
 

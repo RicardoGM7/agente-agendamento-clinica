@@ -3,12 +3,13 @@ import type { LanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { getEnv } from "../config/env.ts";
 
-// Gemini 2.5 Flash public reference pricing (USD per 1M tokens)
+// Gemini Flash public reference pricing (USD per 1M tokens)
 // Used for transparent cost estimation in evals and README.
 const MODEL_PRICING_PER_MILLION: Record<
   string,
   { inputUsd: number; outputUsd: number }
 > = {
+  "gemini-3.5-flash-lite": { inputUsd: 0.1, outputUsd: 0.4 },
   "gemini-2.5-flash": { inputUsd: 0.3, outputUsd: 2.5 },
   "gemini-2.0-flash": { inputUsd: 0.1, outputUsd: 0.4 },
   "gemini-2.5-flash-lite": { inputUsd: 0.1, outputUsd: 0.4 },
@@ -21,7 +22,7 @@ export function estimateCostUsd(
 ): number {
   const pricing =
     MODEL_PRICING_PER_MILLION[modelName] ??
-    MODEL_PRICING_PER_MILLION["gemini-2.5-flash"]!;
+    MODEL_PRICING_PER_MILLION["gemini-3.5-flash-lite"]!;
   const inputCost = (inputTokens / 1_000_000) * pricing.inputUsd;
   const outputCost = (outputTokens / 1_000_000) * pricing.outputUsd;
   return Number((inputCost + outputCost).toFixed(6));

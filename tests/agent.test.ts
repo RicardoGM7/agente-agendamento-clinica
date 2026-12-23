@@ -349,7 +349,8 @@ describe("AgentService — testes determinísticos com MockLanguageModelV4 (sem 
           reason: "Reclamação / fora do escopo",
           summary: "Paciente deseja falar com a gerência sobre cobrança.",
         }),
-        textStep("Transferi sua conversa para a equipe da clínica. Em breve alguém te atende!"),
+        // The loop stops right after the handoff tool call, so the next mocked
+        // response is only consumed after the clinic team resumes the conversation.
         textStep("Olá novamente! Como posso ajudar com sua agenda?"),
       ],
     });
@@ -458,5 +459,307 @@ describe("AgentService — testes determinísticos com MockLanguageModelV4 (sem 
       NOW,
     );
     expect(stillConfirmed).toHaveLength(1);
+  }, 15_000);
+
+  test("trocar de horário no meio do hold (13:00 -> 13:30) na mesma conversa libera o hold anterior sem auto-conflito", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: [
+        toolCallStep("propor_agendamento", {
+          professionalId: SEED_IDS.professionals.rafael,
+          serviceId: SEED_IDS.services.consultaPadrao,
+          startsAt: `${TEST_DATE}T13:00:00-03:00`,
+        }),
+        textStep("Reservei temporariamente às 13:00. Posso confirmar?"),
+        toolCallStep("propor_agendamento", {
+          professionalId: SEED_IDS.professionals.rafael,
+          serviceId: SEED_IDS.services.consultaPadrao,
+          startsAt: `${TEST_DATE}T13:30:00-03:00`,
+        }),
+        textStep("Sem problemas! Troquei a reserva temporária para 13:30. Posso confirmar?"),
+      ],
+    });
+
+    const agent = new AgentService({
+      db,
+      availabilityService,
+      bookingService,
+      conversationService,
+      model,
+      modelName: "mock",
+    });
+
+    const conv = await conversationService.createConversation({
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+    });
+
+    const turn1 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Quero marcar com Dr. Rafael às 13:00.",
+      now: NOW,
+    });
+    expect(turn1.toolExecutions[0]?.ok).toBe(true);
+
+    const turn2 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Pensando bem, prefiro às 13:30.",
+      now: parseClinicDateTime("2027-01-19", "10:01"),
+    });
+    expect(turn2.toolExecutions[0]?.toolName).toBe("propor_agendamento");
+    expect(turn2.toolExecutions[0]?.ok).toBe(true);
+
+    const activeHolds = await bookingService.listActiveHolds(
+      PATIENT_A.phone,
+      parseClinicDateTime("2027-01-19", "10:01"),
+    );
+    expect(activeHolds).toHaveLength(1);
+    expect(activeHolds[0]?.startsAt).toContain("13:30:00");
+  }, 15_000);
+
+  test("guardrail anti-alucinação não gera falso positivo ao listar consulta já confirmada no banco", async () => {
+    const holdA = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.camila,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "15:00"),
+      now: NOW,
+    });
+    await bookingService.confirmHold({
+      holdId: holdA.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: `list-no-fp-${holdA.appointmentId}`,
+      now: parseClinicDateTime("2027-01-19", "10:01"),
+    });
+
+    const model = new MockLanguageModelV4({
+      doGenerate: [
+        toolCallStep("listar_minhas_consultas", {}),
+        textStep("Você tem uma consulta confirmada com a Dra. Camila dia 20/01 às 15:00."),
+      ],
+    });
+
+    const agent = new AgentService({
+      db,
+      availabilityService,
+      bookingService,
+      conversationService,
+      model,
+      modelName: "mock",
+    });
+
+    const conv = await conversationService.createConversation({
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+    });
+
+    const res = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Quais consultas eu tenho marcadas?",
+      now: parseClinicDateTime("2027-01-19", "10:02"),
+    });
+
+    expect(res.guardrailTriggered).toBeNull();
+    expect(res.reply).toContain("consulta confirmada");
+  }, 15_000);
+
+  test("marcar_consulta é recusada no código se a mensagem do paciente não for um 'sim' explícito", async () => {
+    let holdId = "";
+    let step = 0;
+
+    const model = new MockLanguageModelV4({
+      doGenerate: async (options) => {
+        step += 1;
+        if (step === 1) {
+          return toolCallStep("propor_agendamento", {
+            professionalId: SEED_IDS.professionals.rafael,
+            serviceId: SEED_IDS.services.consultaPadrao,
+            startsAt: `${TEST_DATE}T16:00:00-03:00`,
+          });
+        }
+        if (step === 2) {
+          holdId =
+            /"holdId":"([0-9a-f-]+)"/.exec(JSON.stringify(options.prompt))?.[1] ?? "";
+          return textStep("Reservei às 16:00 com o Dr. Rafael. Posso confirmar?");
+        }
+        if (step === 3) {
+          // Misbehaving model: tries to confirm even though the patient said "no".
+          return toolCallStep("marcar_consulta", { holdId });
+        }
+        return textStep("Tudo bem, aguardo sua confirmação.");
+      },
+    });
+
+    const agent = new AgentService({
+      db,
+      availabilityService,
+      bookingService,
+      conversationService,
+      model,
+      modelName: "mock",
+    });
+
+    const conv = await conversationService.createConversation({
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+    });
+
+    await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Quero Consulta Padrão com o Dr. Rafael dia 20/01 às 16:00.",
+      now: NOW,
+    });
+
+    const turn2 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Não, espera, ainda vou ver.",
+      now: parseClinicDateTime("2027-01-19", "10:01"),
+    });
+
+    expect(turn2.toolExecutions[0]?.toolName).toBe("marcar_consulta");
+    expect(turn2.toolExecutions[0]?.ok).toBe(false);
+
+    const confirmed = await bookingService.listPatientAppointments(
+      PATIENT_A.phone,
+      NOW,
+    );
+    expect(confirmed).toHaveLength(0);
+  }, 15_000);
+
+  test("cancelar_consulta exige aprovação explícita em 2 turnos no código (turno 1 não altera banco; turno 2 com 'sim' efetiva)", async () => {
+    const hold = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.camila,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "11:00"),
+      now: NOW,
+    });
+    await bookingService.confirmHold({
+      holdId: hold.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: `cancel-2turn-${hold.appointmentId}`,
+      now: parseClinicDateTime("2027-01-19", "10:01"),
+    });
+
+    const model = new MockLanguageModelV4({
+      doGenerate: [
+        toolCallStep("cancelar_consulta", { appointmentId: hold.appointmentId }),
+        textStep("Deseja mesmo cancelar sua Consulta Padrão com Dra. Camila às 11:00? Responda 'sim'."),
+        toolCallStep("cancelar_consulta", { appointmentId: hold.appointmentId }),
+        textStep("Sua consulta foi cancelada com sucesso!"),
+      ],
+    });
+
+    const agent = new AgentService({
+      db,
+      availabilityService,
+      bookingService,
+      conversationService,
+      model,
+      modelName: "mock",
+    });
+
+    const conv = await conversationService.createConversation({
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+    });
+
+    // Turn 1: asks to cancel -> tool returns awaitingConfirmation, DB MUST remain untouched
+    const turn1 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Quero cancelar minha consulta das 11h.",
+      now: parseClinicDateTime("2027-01-19", "10:02"),
+    });
+    expect(turn1.toolExecutions[0]?.awaitingConfirmation).toBe(true);
+    expect(
+      await bookingService.listPatientAppointments(PATIENT_A.phone, NOW),
+    ).toHaveLength(1);
+
+    // Turn 2: explicit "sim" -> UPDATE actually runs
+    const turn2 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Sim, pode cancelar.",
+      now: parseClinicDateTime("2027-01-19", "10:03"),
+    });
+    expect(turn2.toolExecutions[0]?.ok).toBe(true);
+    expect(turn2.toolExecutions[0]?.awaitingConfirmation).toBeUndefined();
+    expect(
+      await bookingService.listPatientAppointments(PATIENT_A.phone, NOW),
+    ).toHaveLength(0);
+  }, 15_000);
+
+  test("remarcar_consulta exige aprovação explícita em 2 turnos no código (turno 1 mantém horário original; turno 2 com 'sim' move)", async () => {
+    const hold = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.rafael,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "09:00"),
+      now: NOW,
+    });
+    await bookingService.confirmHold({
+      holdId: hold.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: `resched-2turn-${hold.appointmentId}`,
+      now: parseClinicDateTime("2027-01-19", "10:01"),
+    });
+
+    const newStartsAt = `${TEST_DATE}T15:00:00-03:00`;
+    const model = new MockLanguageModelV4({
+      doGenerate: [
+        toolCallStep("remarcar_consulta", {
+          appointmentId: hold.appointmentId,
+          newStartsAt,
+        }),
+        textStep("Posso remarcar sua consulta com Dr. Rafael de 09:00 para 15:00? Responda 'sim'."),
+        toolCallStep("remarcar_consulta", {
+          appointmentId: hold.appointmentId,
+          newStartsAt,
+        }),
+        textStep("Sua consulta foi remarcada com sucesso para às 15:00!"),
+      ],
+    });
+
+    const agent = new AgentService({
+      db,
+      availabilityService,
+      bookingService,
+      conversationService,
+      model,
+      modelName: "mock",
+    });
+
+    const conv = await conversationService.createConversation({
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+    });
+
+    // Turn 1: preview only, original time 09:00 stays untouched in DB
+    const turn1 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Quero remarcar minha consulta para às 15:00.",
+      now: parseClinicDateTime("2027-01-19", "10:02"),
+    });
+    expect(turn1.toolExecutions[0]?.awaitingConfirmation).toBe(true);
+    const afterTurn1 = await bookingService.listPatientAppointments(
+      PATIENT_A.phone,
+      NOW,
+    );
+    expect(afterTurn1[0]?.startsAt).toContain("09:00:00");
+
+    // Turn 2: explicit "sim" -> moves to 15:00
+    const turn2 = await agent.sendMessage({
+      conversationId: conv.id,
+      message: "Sim, pode remarcar!",
+      now: parseClinicDateTime("2027-01-19", "10:03"),
+    });
+    expect(turn2.toolExecutions[0]?.ok).toBe(true);
+    expect(turn2.toolExecutions[0]?.awaitingConfirmation).toBeUndefined();
+    const afterTurn2 = await bookingService.listPatientAppointments(
+      PATIENT_A.phone,
+      NOW,
+    );
+    expect(afterTurn2[0]?.startsAt).toContain("15:00:00");
   }, 15_000);
 });

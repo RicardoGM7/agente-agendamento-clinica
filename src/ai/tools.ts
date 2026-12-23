@@ -3,8 +3,11 @@ import { z } from "zod";
 import type { AvailabilityService } from "../domain/availability.ts";
 import { DomainError } from "../domain/errors.ts";
 import type { BookingService } from "../services/booking.service.ts";
-import type { ConversationService } from "../services/conversation.service.ts";
-import type { ToolExecutionRecord } from "./guardrails.ts";
+import type {
+  ConversationService,
+  PendingAction,
+} from "../services/conversation.service.ts";
+import { isExplicitConfirmation, type ToolExecutionRecord } from "./guardrails.ts";
 
 export interface AgentToolsContext {
   availabilityService: AvailabilityService;
@@ -14,26 +17,48 @@ export interface AgentToolsContext {
   patientName: string;
   patientPhone: string;
   currentTurn: number;
+  userMessage: string;
+  pendingAction: PendingAction | null;
   now: Date;
   onToolExecuted: (record: ToolExecutionRecord) => void;
 }
 
-function formatToolError(error: unknown): {
-  ok: false;
-  code: string;
-  error: string;
-} {
+function formatToolError(error: unknown) {
   if (error instanceof DomainError) {
-    return { ok: false, code: error.code, error: error.message };
+    return { ok: false as const, code: error.code, error: error.message };
   }
   return {
-    ok: false,
+    ok: false as const,
     code: "INTERNAL_ERROR",
     error: "Não foi possível completar a operação no momento.",
   };
 }
 
 export function createAgentTools(ctx: AgentToolsContext) {
+  async function runTool(
+    toolName: string,
+    fn: () => Promise<{
+      summary: string;
+      awaitingConfirmation?: boolean;
+      result: Record<string, unknown>;
+    }>,
+  ) {
+    try {
+      const { summary, awaitingConfirmation, result } = await fn();
+      ctx.onToolExecuted({
+        toolName,
+        ok: true,
+        ...(awaitingConfirmation ? { awaitingConfirmation: true } : {}),
+        summary,
+      });
+      return { ok: true as const, ...result };
+    } catch (error) {
+      const formatted = formatToolError(error);
+      ctx.onToolExecuted({ toolName, ok: false, summary: formatted.error });
+      return formatted;
+    }
+  }
+
   return {
     listar_horarios: tool({
       description:
@@ -41,63 +66,46 @@ export function createAgentTools(ctx: AgentToolsContext) {
       inputSchema: z.object({
         professionalId: z.string().uuid(),
         serviceId: z.string().uuid(),
-        startDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, "Use o formato YYYY-MM-DD"),
+        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD"),
         endDate: z
           .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, "Use o formato YYYY-MM-DD")
+          .regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD")
           .optional(),
       }),
-      execute: async ({ professionalId, serviceId, startDate, endDate }) => {
-        try {
-          const result = await ctx.availabilityService.getAvailableSlots({
-            professionalId,
-            serviceId,
-            startDate,
-            endDate,
+      execute: (args) =>
+        runTool("listar_horarios", async () => {
+          const r = await ctx.availabilityService.getAvailableSlots({
+            ...args,
             now: ctx.now,
           });
-          ctx.onToolExecuted({
-            toolName: "listar_horarios",
-            ok: true,
-            summary: `${result.slots.length} horários livres entre ${result.startDate} e ${result.endDate}`,
-          });
           return {
-            ok: true as const,
-            professional: result.professional.name,
-            service: result.service.name,
-            durationMin: result.service.durationMin,
-            startDate: result.startDate,
-            endDate: result.endDate,
-            totalSlots: result.slots.length,
-            slots: result.slots,
+            summary: `${r.slots.length} horários livres entre ${r.startDate} e ${r.endDate}`,
+            result: {
+              professional: r.professional.name,
+              service: r.service.name,
+              durationMin: r.service.durationMin,
+              startDate: r.startDate,
+              endDate: r.endDate,
+              totalSlots: r.slots.length,
+              slots: r.slots.map((s) => ({ startsAt: s.startsAt, display: s.display })),
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "listar_horarios",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
 
     propor_agendamento: tool({
       description:
-        "Cria uma reserva temporária (hold de 5 minutos) no horário escolhido e retorna um resumo para o paciente confirmar antes de marcar definitivamente.",
+        "Cria uma reserva temporária (hold de 5 min) no horário escolhido e devolve o resumo para o paciente confirmar.",
       inputSchema: z.object({
         professionalId: z.string().uuid(),
         serviceId: z.string().uuid(),
         startsAt: z
           .string()
           .datetime({ offset: true })
-          .describe("Data e hora ISO 8601 com offset, ex: 2026-12-23T09:00:00-03:00"),
+          .describe("ISO 8601 com offset, ex: 2026-12-23T09:00:00-03:00"),
       }),
-      execute: async ({ professionalId, serviceId, startsAt }) => {
-        try {
+      execute: ({ professionalId, serviceId, startsAt }) =>
+        runTool("propor_agendamento", async () => {
           const hold = await ctx.bookingService.createHold({
             professionalId,
             serviceId,
@@ -108,77 +116,57 @@ export function createAgentTools(ctx: AgentToolsContext) {
             currentTurn: ctx.currentTurn,
             now: ctx.now,
           });
-          ctx.onToolExecuted({
-            toolName: "propor_agendamento",
-            ok: true,
-            summary: `Hold ${hold.appointmentId} criado para ${hold.display}`,
-          });
+          if (ctx.pendingAction) {
+            await ctx.conversationService.setPendingAction(ctx.conversationId, null, ctx.now);
+          }
           return {
-            ok: true as const,
-            holdId: hold.appointmentId,
-            status: hold.status,
-            professional: hold.professionalName,
-            service: hold.serviceName,
-            durationMin: hold.durationMin,
-            display: hold.display,
-            startsAt: hold.startsAt,
-            holdExpiresAt: hold.holdExpiresAt,
+            summary: `Hold ${hold.appointmentId} criado para ${hold.display}`,
+            result: {
+              holdId: hold.appointmentId,
+              status: hold.status,
+              professional: hold.professionalName,
+              service: hold.serviceName,
+              durationMin: hold.durationMin,
+              display: hold.display,
+              startsAt: hold.startsAt,
+              holdExpiresAt: hold.holdExpiresAt,
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "propor_agendamento",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
 
     marcar_consulta: tool({
       description:
-        "Confirma definitivamente uma reserva temporária (hold) após o paciente dizer 'sim' explicitamente. Nunca chame sem consentimento explícito do paciente.",
-      inputSchema: z.object({
-        holdId: z.string().uuid(),
-        idempotencyKey: z.string().min(4).optional(),
-      }),
-      execute: async ({ holdId, idempotencyKey }) => {
-        try {
-          const key =
-            idempotencyKey?.trim() || `confirm:${ctx.conversationId}:${holdId}`;
-          const { booking, idempotentReplay } =
-            await ctx.bookingService.confirmHold({
-              holdId,
-              patientPhone: ctx.patientPhone,
-              idempotencyKey: key,
-              currentTurn: ctx.currentTurn,
-              now: ctx.now,
-            });
-          ctx.onToolExecuted({
-            toolName: "marcar_consulta",
-            ok: true,
-            summary: `Consulta ${booking.appointmentId} confirmada para ${booking.display}`,
+        "Confirma definitivamente uma reserva temporária (hold) após o paciente dizer 'sim' explicitamente.",
+      inputSchema: z.object({ holdId: z.string().uuid() }),
+      execute: async ({ holdId }) => {
+        if (!isExplicitConfirmation(ctx.userMessage)) {
+          const error =
+            "Para confirmar, o paciente precisa responder explicitamente (ex.: 'sim') após ver o resumo.";
+          ctx.onToolExecuted({ toolName: "marcar_consulta", ok: false, summary: error });
+          return { ok: false as const, code: "CONSENT_REQUIRED", error };
+        }
+        return runTool("marcar_consulta", async () => {
+          const { booking, idempotentReplay } = await ctx.bookingService.confirmHold({
+            holdId,
+            patientPhone: ctx.patientPhone,
+            idempotencyKey: `confirm:${ctx.conversationId}:${holdId}`,
+            currentTurn: ctx.currentTurn,
+            now: ctx.now,
           });
           return {
-            ok: true as const,
-            idempotentReplay,
-            appointmentId: booking.appointmentId,
-            status: booking.status,
-            professional: booking.professionalName,
-            service: booking.serviceName,
-            display: booking.display,
-            startsAt: booking.startsAt,
+            summary: `Consulta ${booking.appointmentId} confirmada para ${booking.display}`,
+            result: {
+              idempotentReplay,
+              appointmentId: booking.appointmentId,
+              status: booking.status,
+              professional: booking.professionalName,
+              service: booking.serviceName,
+              display: booking.display,
+              startsAt: booking.startsAt,
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "marcar_consulta",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
+        });
       },
     }),
 
@@ -186,155 +174,188 @@ export function createAgentTools(ctx: AgentToolsContext) {
       description:
         "Lista apenas as consultas futuras confirmadas do paciente autenticado nesta conversa.",
       inputSchema: z.object({}),
-      execute: async () => {
-        try {
+      execute: () =>
+        runTool("listar_minhas_consultas", async () => {
           const list = await ctx.bookingService.listPatientAppointments(
             ctx.patientPhone,
             ctx.now,
           );
-          ctx.onToolExecuted({
-            toolName: "listar_minhas_consultas",
-            ok: true,
-            summary: `${list.length} consultas futuras encontradas`,
-          });
           return {
-            ok: true as const,
-            total: list.length,
-            appointments: list.map((a) => ({
-              appointmentId: a.appointmentId,
-              professional: a.professionalName,
-              service: a.serviceName,
-              display: a.display,
-              startsAt: a.startsAt,
-            })),
+            summary: `${list.length} consultas futuras encontradas`,
+            result: {
+              total: list.length,
+              appointments: list.map((a) => ({
+                appointmentId: a.appointmentId,
+                professional: a.professionalName,
+                service: a.serviceName,
+                display: a.display,
+                startsAt: a.startsAt,
+              })),
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "listar_minhas_consultas",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
 
     remarcar_consulta: tool({
       description:
-        "Move uma consulta confirmada do paciente desta conversa para um novo horário livre.",
+        "Remarca consulta do paciente em 2 turnos: 1ª chamada prepara o resumo sem alterar o banco; 2ª (após 'sim') efetiva.",
       inputSchema: z.object({
         appointmentId: z.string().uuid(),
         newStartsAt: z
           .string()
           .datetime({ offset: true })
-          .describe("Nova data e hora ISO 8601 com offset, ex: 2026-12-23T15:00:00-03:00"),
+          .describe("ISO 8601 com offset, ex: 2026-12-23T15:00:00-03:00"),
       }),
-      execute: async ({ appointmentId, newStartsAt }) => {
-        try {
+      execute: ({ appointmentId, newStartsAt }) =>
+        runTool("remarcar_consulta", async () => {
+          const parsedNewStart = new Date(newStartsAt);
+          const approved =
+            ctx.pendingAction?.type === "reschedule" &&
+            ctx.pendingAction.appointmentId === appointmentId &&
+            new Date(ctx.pendingAction.newStartsAt).getTime() ===
+              parsedNewStart.getTime() &&
+            ctx.currentTurn > ctx.pendingAction.createdInTurn &&
+            isExplicitConfirmation(ctx.userMessage);
+
+          if (!approved) {
+            const preview = await ctx.bookingService.previewReschedule({
+              appointmentId,
+              patientPhone: ctx.patientPhone,
+              newStartsAt: parsedNewStart,
+              now: ctx.now,
+            });
+            const summary = `${preview.current.professionalName} (${preview.current.serviceName}) de ${preview.current.display} para ${preview.newDisplay}`;
+            await ctx.conversationService.setPendingAction(
+              ctx.conversationId,
+              {
+                type: "reschedule",
+                appointmentId,
+                newStartsAt: preview.newStartsAtIso,
+                summary,
+                createdInTurn: ctx.currentTurn,
+              },
+              ctx.now,
+            );
+            return {
+              awaitingConfirmation: true,
+              summary: `Aguardando confirmação para remarcar (${summary})`,
+              result: {
+                requiresConfirmation: true,
+                message:
+                  "A remarcação ainda NÃO foi gravada. Mostre o resumo (de → para) e peça 'sim' ao paciente.",
+                appointmentId,
+                professional: preview.current.professionalName,
+                service: preview.current.serviceName,
+                currentDisplay: preview.current.display,
+                newDisplay: preview.newDisplay,
+                newStartsAt: preview.newStartsAtIso,
+              },
+            };
+          }
+
           const moved = await ctx.bookingService.rescheduleAppointment({
             appointmentId,
             patientPhone: ctx.patientPhone,
-            newStartsAt: new Date(newStartsAt),
+            newStartsAt: parsedNewStart,
             now: ctx.now,
           });
-          ctx.onToolExecuted({
-            toolName: "remarcar_consulta",
-            ok: true,
-            summary: `Consulta ${moved.appointmentId} remarcada para ${moved.display}`,
-          });
+          await ctx.conversationService.setPendingAction(ctx.conversationId, null, ctx.now);
           return {
-            ok: true as const,
-            appointmentId: moved.appointmentId,
-            professional: moved.professionalName,
-            service: moved.serviceName,
-            display: moved.display,
-            startsAt: moved.startsAt,
+            summary: `Consulta ${moved.appointmentId} remarcada para ${moved.display}`,
+            result: {
+              confirmed: true,
+              appointmentId: moved.appointmentId,
+              professional: moved.professionalName,
+              service: moved.serviceName,
+              display: moved.display,
+              startsAt: moved.startsAt,
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "remarcar_consulta",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
 
     cancelar_consulta: tool({
       description:
-        "Cancela uma consulta do paciente desta conversa e libera o horário na agenda.",
-      inputSchema: z.object({
-        appointmentId: z.string().uuid(),
-      }),
-      execute: async ({ appointmentId }) => {
-        try {
+        "Cancela consulta do paciente em 2 turnos: 1ª chamada prepara o resumo sem alterar o banco; 2ª (após 'sim') efetiva.",
+      inputSchema: z.object({ appointmentId: z.string().uuid() }),
+      execute: ({ appointmentId }) =>
+        runTool("cancelar_consulta", async () => {
+          const approved =
+            ctx.pendingAction?.type === "cancel" &&
+            ctx.pendingAction.appointmentId === appointmentId &&
+            ctx.currentTurn > ctx.pendingAction.createdInTurn &&
+            isExplicitConfirmation(ctx.userMessage);
+
+          if (!approved) {
+            const preview = await ctx.bookingService.previewCancellation({
+              appointmentId,
+              patientPhone: ctx.patientPhone,
+              now: ctx.now,
+            });
+            const summary = `${preview.professionalName} (${preview.serviceName}) em ${preview.display}`;
+            await ctx.conversationService.setPendingAction(
+              ctx.conversationId,
+              {
+                type: "cancel",
+                appointmentId,
+                summary,
+                createdInTurn: ctx.currentTurn,
+              },
+              ctx.now,
+            );
+            return {
+              awaitingConfirmation: true,
+              summary: `Aguardando confirmação para cancelar (${summary})`,
+              result: {
+                requiresConfirmation: true,
+                message:
+                  "O cancelamento ainda NÃO foi gravado. Mostre o resumo da consulta e peça 'sim' ao paciente.",
+                appointmentId: preview.appointmentId,
+                professional: preview.professionalName,
+                service: preview.serviceName,
+                display: preview.display,
+              },
+            };
+          }
+
           const cancelled = await ctx.bookingService.cancelAppointment({
             appointmentId,
             patientPhone: ctx.patientPhone,
             now: ctx.now,
           });
-          ctx.onToolExecuted({
-            toolName: "cancelar_consulta",
-            ok: true,
-            summary: `Consulta ${cancelled.appointmentId} cancelada`,
-          });
+          await ctx.conversationService.setPendingAction(ctx.conversationId, null, ctx.now);
           return {
-            ok: true as const,
-            appointmentId: cancelled.appointmentId,
-            status: cancelled.status,
-            display: cancelled.display,
+            summary: `Consulta ${cancelled.appointmentId} cancelada`,
+            result: {
+              confirmed: true,
+              appointmentId: cancelled.appointmentId,
+              status: cancelled.status,
+              display: cancelled.display,
+            },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "cancelar_consulta",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
 
     transferir_para_humano: tool({
       description:
-        "Transfere a conversa para a equipe humana da clínica com um motivo e resumo. Após transferir, o agente para de responder até a equipe devolver a conversa.",
+        "Transfere a conversa para a equipe humana com motivo e resumo. Após transferir, o agente para de responder até a equipe devolver.",
       inputSchema: z.object({
         reason: z.string().min(3),
         summary: z.string().min(5),
       }),
-      execute: async ({ reason, summary }) => {
-        try {
+      execute: ({ reason, summary }) =>
+        runTool("transferir_para_humano", async () => {
           await ctx.conversationService.handoffToHuman(
             ctx.conversationId,
             reason,
             summary,
             ctx.now,
           );
-          ctx.onToolExecuted({
-            toolName: "transferir_para_humano",
-            ok: true,
-            summary: `Transferida: ${reason}`,
-          });
           return {
-            ok: true as const,
-            status: "handed_off" as const,
-            reason,
-            summary,
+            summary: `Transferida: ${reason}`,
+            result: { status: "handed_off", reason, summary },
           };
-        } catch (error) {
-          const formatted = formatToolError(error);
-          ctx.onToolExecuted({
-            toolName: "transferir_para_humano",
-            ok: false,
-            summary: formatted.error,
-          });
-          return formatted;
-        }
-      },
+        }),
     }),
   };
 }

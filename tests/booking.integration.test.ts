@@ -334,4 +334,117 @@ describe("BookingService — integração PostgreSQL (hold, idempotência, conco
       }),
     ).rejects.toBeInstanceOf(ForbiddenError);
   });
+
+  test("backend rejeita horário fora da grade de slots (ex: 09:17), mesmo dentro do expediente", async () => {
+    await expect(
+      bookingService.createHold({
+        professionalId: SEED_IDS.professionals.camila,
+        serviceId: SEED_IDS.services.consultaPadrao,
+        patientName: PATIENT_A.name,
+        patientPhone: PATIENT_A.phone,
+        startsAt: parseClinicDateTime(TEST_DATE, "09:17"),
+        now: NOW_BEFORE_TEST_DAY,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  test("paciente não pode ter duas consultas sobrepostas com profissionais diferentes", async () => {
+    const hold = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.camila,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "09:00"),
+      now: NOW_BEFORE_TEST_DAY,
+    });
+    await bookingService.confirmHold({
+      holdId: hold.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: `overlap-${hold.appointmentId}`,
+      now: parseClinicDateTime("2027-01-12", "10:01"),
+    });
+
+    await expect(
+      bookingService.createHold({
+        professionalId: SEED_IDS.professionals.rafael,
+        serviceId: SEED_IDS.services.consultaPadrao,
+        patientName: PATIENT_A.name,
+        patientPhone: PATIENT_A.phone,
+        startsAt: parseClinicDateTime(TEST_DATE, "09:00"),
+        now: parseClinicDateTime("2027-01-12", "10:02"),
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  test("chave de idempotência reutilizada para outra reserva é rejeitada (não devolve a reserva antiga)", async () => {
+    const hold1 = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.camila,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "10:00"),
+      now: NOW_BEFORE_TEST_DAY,
+    });
+    const hold2 = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.camila,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "11:00"),
+      now: NOW_BEFORE_TEST_DAY,
+    });
+
+    const sharedKey = `shared-key-${hold1.appointmentId}`;
+    await bookingService.confirmHold({
+      holdId: hold1.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: sharedKey,
+      now: parseClinicDateTime("2027-01-12", "10:01"),
+    });
+
+    await expect(
+      bookingService.confirmHold({
+        holdId: hold2.appointmentId,
+        patientPhone: PATIENT_A.phone,
+        idempotencyKey: sharedKey,
+        now: parseClinicDateTime("2027-01-12", "10:02"),
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  test("não permite cancelar nem remarcar consulta que já aconteceu", async () => {
+    const hold = await bookingService.createHold({
+      professionalId: SEED_IDS.professionals.rafael,
+      serviceId: SEED_IDS.services.consultaPadrao,
+      patientName: PATIENT_A.name,
+      patientPhone: PATIENT_A.phone,
+      startsAt: parseClinicDateTime(TEST_DATE, "09:00"),
+      now: NOW_BEFORE_TEST_DAY,
+    });
+    await bookingService.confirmHold({
+      holdId: hold.appointmentId,
+      patientPhone: PATIENT_A.phone,
+      idempotencyKey: `past-${hold.appointmentId}`,
+      now: parseClinicDateTime("2027-01-12", "10:01"),
+    });
+
+    const afterAppointment = parseClinicDateTime(TEST_DATE, "10:00");
+
+    await expect(
+      bookingService.cancelAppointment({
+        appointmentId: hold.appointmentId,
+        patientPhone: PATIENT_A.phone,
+        now: afterAppointment,
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    await expect(
+      bookingService.rescheduleAppointment({
+        appointmentId: hold.appointmentId,
+        patientPhone: PATIENT_A.phone,
+        newStartsAt: parseClinicDateTime("2027-01-14", "09:00"),
+        now: afterAppointment,
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+  });
 });
