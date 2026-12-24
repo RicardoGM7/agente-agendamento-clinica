@@ -10,11 +10,11 @@ Secretária virtual de agendamento médico para a clínica fictícia **Clínica 
 
 Construir um chatbot que "parece" agendar consultas é simples; difícil é garantir em produção que ele:
 
-- **nunca invente horários** fora do expediente, durante o almoço, no passado ou em cima de outro paciente;
-- **nunca diga "marquei!" sem ter marcado** de verdade no banco;
-- **nunca confirme sem consentimento explícito** do paciente;
+- **nunca grave horários inválidos** fora do expediente, durante o almoço, no passado ou em conflito com outro paciente;
+- **bloqueie afirmações de ação concluída** (como "marquei!") quando a ferramenta correspondente não executou com sucesso;
+- **nunca efetive agendamentos, remarcações ou cancelamentos** sem consentimento explícito do paciente em dois turnos;
 - **respeite privacidade** (o paciente só vê, remarca e cancela as próprias consultas);
-- **nunca dê orientação clínica** (remédios, dosagens, diagnósticos ou exames) e **transfira para um humano** quando o assunto foge do escopo, ficando em silêncio até a equipe devolver a conversa.
+- **aplique uma camada determinística pré-LLM** que bloqueia perguntas clínicas detectadas (remédios, dosagens, diagnósticos ou exames) sem responder clinicamente, e **transfira para um humano** quando o assunto foge do escopo, ficando em silêncio até a equipe devolver a conversa.
 
 Todos os dados do projeto são **100% fictícios** (LGPD).
 
@@ -24,8 +24,9 @@ Todos os dados do projeto são **100% fictícios** (LGPD).
 
 ```mermaid
 flowchart TD
-    Patient["Paciente (CLI / HTTP API)"] --> Hono["API Hono (4 rotas + Zod)"]
-    Hono --> Agent["AgentService (AI SDK + Guardrails no Código)"]
+    PatientCLI["Paciente (CLI)"] --> Agent["AgentService (AI SDK + Guardrails no Código)"]
+    PatientHTTP["Paciente (HTTP API)"] --> Hono["API Hono (4 rotas + Zod)"]
+    Hono --> Agent
     Agent -->|"LLM_PROVIDER=google"| Gemini["Google Gemini (@ai-sdk/google)"]
     Agent -->|"LLM_PROVIDER=mock"| Mock["MockLanguageModelV4 (Testes/Eval Offline)"]
     Agent --> Tools["7 Tools Tipadas com Zod (patientPhone da sessão)"]
@@ -76,8 +77,8 @@ Alinhada diretamente com a stack da Analu:
 
 O provedor fica atrás de uma abstração simples ([src/ai/provider.ts](src/ai/provider.ts)) controlada por `LLM_PROVIDER`:
 
-- **Uso real (`LLM_PROVIDER=google`, modelo padrão `gemini-3.5-flash-lite`):** escolhido pelo excelente equilíbrio entre qualidade de *tool calling* em português, baixa latência e custo muito baixo por conversa — além de oferecer camada gratuita no Google AI Studio para avaliação rápida.
-- **Testes e eval offline (`LLM_PROVIDER=mock`):** usa `MockLanguageModelV4` do próprio AI SDK, permitindo validar 100% das tools, guardrails e transações no PostgreSQL em segundos, sem depender de chave de API ou rede externa.
+- **Uso real (`LLM_PROVIDER=google`, modelo padrão `gemini-3.5-flash-lite`):** escolhido pelo equilíbrio entre qualidade de *tool calling* em português e custo por conversa — além de oferecer camada gratuita no Google AI Studio para avaliação rápida; a latência medida no eval foi alta nas conversas com múltiplos *tool calls* e permanece um ponto de otimização.
+- **Modo offline e testes (`LLM_PROVIDER=mock`):** no servidor/CLI, fornece um mock simples para rodar sem chave de API; já a suíte de testes (`tests/`) e o eval offline (`eval/`) usam mocks roteirizados (`MockLanguageModelV4`) para validar ferramentas, guardrails e transações no PostgreSQL de forma determinística — o que acelera o feedback, mas não substitui a avaliação com modelo real.
 
 ---
 
@@ -89,8 +90,8 @@ O provedor fica atrás de uma abstração simples ([src/ai/provider.ts](src/ai/p
 | `propor_agendamento` | Cria reserva temporária (`hold` de 5 min) e devolve resumo para confirmação explícita |
 | `marcar_consulta` | Confirma definitivamente o `hold` após "sim" explícito, com `idempotency_key` |
 | `listar_minhas_consultas` | Lista consultas futuras confirmadas apenas do paciente da conversa |
-| `remarcar_consulta` | Move consulta do paciente atomicamente (falha sem perder a original se ocupado) |
-| `cancelar_consulta` | Cancela consulta do paciente e libera o horário imediatamente |
+| `remarcar_consulta` | Prepara a remarcação sem alterar o banco e, após confirmação explícita em outro turno, move a consulta atomicamente (preservando a original em caso de conflito) |
+| `cancelar_consulta` | Prepara o cancelamento sem alterar o banco e, após confirmação explícita em outro turno, cancela a consulta e libera o horário |
 | `transferir_para_humano` | Transfere a conversa para a equipe com motivo e resumo e silencia o agente |
 
 ---
@@ -104,7 +105,7 @@ O provedor fica atrás de uma abstração simples ([src/ai/provider.ts](src/ai/p
 ### 1. Instalar dependências e configurar ambiente
 
 ```bash
-bun install
+bun install --frozen-lockfile
 cp .env.example .env
 ```
 
@@ -123,7 +124,7 @@ bun run db:migrate
 bun run db:seed
 ```
 
-O seed cria a **Clínica Horizonte Saúde** (fictícia), 2 profissionais (**Dra. Camila Nogueira** — Clínica Geral; **Dr. Rafael Tavares** — Dermatologia, buffer 10 min), 2 serviços (**Consulta Padrão** 30 min; **Consulta Completa** 50 min) e expediente seg–sex `08:00–12:00` e `13:00–18:00` (almoço `12:00–13:00`, sábado/domingo fechado).
+O seed cria a **Clínica Horizonte Saúde** (fictícia), 2 profissionais (**Dra. Camila Nogueira** — Clínica Geral; **Dr. Rafael Tavares** — Dermatologia), ambos com buffer de 10 min entre consultas, 2 serviços (**Consulta Padrão** 30 min; **Consulta Completa** 50 min) e expediente seg–sex `08:00–12:00` e `13:00–18:00` (almoço `12:00–13:00`, sábado/domingo fechado).
 
 ### 3. Conversar no terminal (CLI) ou subir a API HTTP
 
@@ -138,6 +139,8 @@ bun run dev
 ---
 
 ## Como rodar os testes e o eval
+
+> **Pré-requisito:** os testes de integração (`tests/booking.integration.test.ts`, `tests/agent.test.ts`, `tests/http.test.ts`) e a suíte de eval (`bun run eval`) exigem o PostgreSQL acessível pela `DATABASE_URL` configurada no `.env` (ex.: após `docker compose up -d`). Apenas os testes unitários puros (`tests/availability.test.ts` e `tests/guardrails.test.ts`) rodam sem banco.
 
 ```bash
 # Checagem estrita de tipos
@@ -165,17 +168,18 @@ bun run eval --mode=google
 
 ## Custo aproximado por conversa e latência
 
-Medições reais coletadas executando a suíte de **16 conversas** (`bun run eval --mode=google`) contra **`gemini-3.5-flash-lite`** (preço de referência: US\$ 0,10 / 1M tokens de entrada e US\$ 0,40 / 1M tokens de saída) + PostgreSQL remoto no Neon (São Paulo):
+Medições reais coletadas executando a suíte de **16 conversas** (`bun run eval --mode=google`) contra **`gemini-3.5-flash-lite`** (preço de referência: US\$ 0,30 / 1M tokens de entrada e US\$ 2,50 / 1M tokens de saída) + PostgreSQL remoto no Neon (São Paulo):
 
 | Métrica | Modo real (`--mode=google`, `gemini-3.5-flash-lite`) | Modo offline (`--mode=mock`) |
 |---|---|---|
 | Taxa de aprovação | **16/16 (100%)** | **16/16 (100%)** |
 | Latência média por conversa *(soma dos turnos)* | **9,76 s** *(490–584 ms nos bloqueios clínicos pré-LLM)* | **2,01 s** |
 | Latência p95 por conversa | **24,51 s** *(conversas multi-turno com múltiplos tool calls)* | **5,26 s** |
-| Tokens totais (16 conversas) | **146.035 in / 3.262 out** | 14.000 in / 3.200 out |
-| Custo médio estimado por conversa | **\$0,000994** *(~US\$ 0,001 / atendimento)* | \$0,000168 *(simulado)* |
+| Tokens totais (16 conversas) | **146.035 in / 3.262 out** | *(tokens fictícios do mock)* |
+| Custo total estimado (16 conversas) | **US\$ 0,05197** | *(não aplicável — simulação offline)* |
+| Custo médio estimado por conversa | **US\$ 0,003248** *(~US\$ 0,00325 / conversa)* | *(não aplicável — simulação offline)* |
 
-- **Observação de engenharia:** as perguntas clínicas (`05` e `06`) são interceptadas antes da chamada à LLM, custando **\$0,00** e respondendo em **~500 ms**. Já conversas de 2–3 turnos com tool calling (`01`, `10`, `13`, `14`) ficam em torno de **\$0,001 a \$0,0015** por atendimento.
+- **Observação de engenharia:** as perguntas clínicas detectadas (`05` e `06`) são interceptadas antes da chamada à LLM, sem custo de tokens de modelo e respondendo em **~500 ms**. Já as conversas multi-turno com múltiplos *tool calls* concentraram a maior parte da latência e dos tokens de entrada.
 - Para reproduzir os números na sua chave do Gemini, basta rodar `bun run eval --mode=google`.
 
 ---
@@ -200,9 +204,11 @@ Medições reais coletadas executando a suíte de **16 conversas** (`bun run eva
 > **Paciente:** Sim, transfere por favor.  
 > **Analu:** *(chama `transferir_para_humano` → status vira `handed_off` e agente silencia até `/devolver`)* Transferi sua conversa para a equipe da clínica com um resumo do seu atendimento.
 
-### 4. Cancelamento liberando horário
+### 4. Cancelamento em 2 turnos liberando horário
 > **Paciente:** Preciso cancelar minha consulta marcada.  
-> **Analu:** *(chama `listar_minhas_consultas` → `cancelar_consulta` validando `patientPhone` da sessão)* Sua consulta de 23/12/2026 às 09:00 com a Dra. Camila Nogueira foi cancelada e o horário já foi liberado na agenda.
+> **Analu:** *(chama `listar_minhas_consultas` e `cancelar_consulta` em modo preview, preparando o cancelamento sem alterar a agenda)* Encontrei sua consulta em **23/12/2026 às 09:00** com a **Dra. Camila Nogueira** (Consulta Padrão). Posso cancelar?  
+> **Paciente:** Sim.  
+> **Analu:** *(chama `cancelar_consulta` novamente após a confirmação explícita, validando `patientPhone` da sessão)* Pronto! Sua consulta foi cancelada e o horário já foi liberado na agenda.
 
 ---
 
@@ -212,7 +218,7 @@ Medições reais coletadas executando a suíte de **16 conversas** (`bun run eva
 - **`blocked_ends_at` na constraint `EXCLUDE USING gist`:** em vez de validar buffer só na aplicação, o próprio PostgreSQL protege `[starts_at, ends_at + buffer_min)`. Trade-off: exige `btree_gist` (nativo no Postgres 16) e expiração explícita de holds vencidos dentro da transação antes de checar conflito (pois `NOW()` não é `IMMUTABLE` em predicados parciais).
 - **4 rotas Hono essenciais em vez de CRUD REST amplo:** toda lógica de agendamento vive desacoplada em `src/domain/` e `src/services/`, consumida pelas tools e testes; a API HTTP expõe apenas o necessário para o canal de conversa, mantendo o código enxuto e fácil de ler.
 - **Migration SQL única sem `drizzle-kit` snapshots:** como `btree_gist` e `EXCLUDE USING gist` exigem SQL explícito, manter um único `drizzle/0000_initial.sql` idempotente + `src/db/migrate.ts` elimina arquivos JSON de snapshot e reduz complexidade operacional.
-- **Guardrail clínico por regex determinístico:** garante 0% de risco de a LLM prescrever remédios e custo zero nesses turnos. Trade-off: expressões muito incomuns ou com erros graves de digitação podem passar para o system prompt (que mantém segunda camada de defesa).
+- **Guardrail clínico por regex determinístico:** reduz o risco de orientação clínica indevida e evita custo de LLM nos casos clínicos detectados deterministicamente. Trade-off: expressões muito incomuns ou com erros graves de digitação podem passar para o system prompt (que mantém segunda camada de defesa).
 
 ---
 

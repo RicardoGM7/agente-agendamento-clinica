@@ -9,7 +9,7 @@ const MODEL_PRICING_PER_MILLION: Record<
   string,
   { inputUsd: number; outputUsd: number }
 > = {
-  "gemini-3.5-flash-lite": { inputUsd: 0.1, outputUsd: 0.4 },
+  "gemini-3.5-flash-lite": { inputUsd: 0.3, outputUsd: 2.5 },
   "gemini-2.5-flash": { inputUsd: 0.3, outputUsd: 2.5 },
   "gemini-2.0-flash": { inputUsd: 0.1, outputUsd: 0.4 },
   "gemini-2.5-flash-lite": { inputUsd: 0.1, outputUsd: 0.4 },
